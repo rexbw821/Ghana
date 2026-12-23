@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tamale: Central to the Airport</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#b9cbd8;font:14px/1.4 system-ui,sans-serif;color:#1d1d1b}
+  canvas{display:block}
+  .panel{position:fixed;background:rgba(255,255,255,.92);border-radius:8px;padding:10px 14px}
+  #info{top:12px;left:12px;max-width:260px}
+  #info h1{font-size:16px;margin:0 0 4px}
+  #info p{margin:6px 0}
+  button{font:inherit;margin:2px 4px 2px 0;cursor:pointer}
+  #credit{right:8px;bottom:8px;font-size:11px;padding:4px 8px}
+  .tag{background:#1d1d1b;color:#fff;border-radius:6px;padding:2px 8px;font-size:12px;white-space:nowrap}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div class="panel" id="info">
+  <h1>Tamale: Central to the Airport</h1>
+  <p id="status">Building the city…</p>
+  <p><b>W A S D</b> to fly, <b>E</b> up, <b>Q</b> down, <b>Shift</b> faster.<br>Drag to turn. Right-drag to slide. Scroll to zoom.</p>
+  <label><input type="checkbox" id="satellite" checked> Satellite view</label>
+  <div id="buttons"><button id="all">Whole map</button><button id="drive">Ride the route</button></div>
+  <p><a href="game.html"><b>Drive it (race game)</b></a></p>
+  <p><a href="scan.html">Drone photo view (north Tamale)</a></p>
+</div>
+<div class="panel" id="credit">Map © OpenStreetMap contributors, ODbL. Building heights are guessed.<span id="satcredit"></span></div>
+<script type="module">
+import * as THREE from 'three';
+import { MapControls } from 'three/addons/controls/MapControls.js';
+import { fly } from './fly.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { buildWorld, ribbon } from './world.js';
+import { CREDIT } from './satellite.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.append(renderer.domElement);
+const labels = new CSS2DRenderer();
+labels.setSize(innerWidth, innerHeight);
+Object.assign(labels.domElement.style, { position: 'fixed', top: 0, left: 0, pointerEvents: 'none' });
+document.body.append(labels.domElement);
+
+const scene = new THREE.Scene();
+const { data, local, route, along, total, sat, showSatellite } = await buildWorld(scene);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 2, 40000);
+const controls = new MapControls(camera, renderer.domElement);
+controls.maxPolarAngle = 1.45;
+controls.minDistance = 20;
+controls.maxDistance = 30000;
+
+// ---- route and landmarks ----
+scene.add(new THREE.Mesh(ribbon(route, 7, 0.6), new THREE.MeshBasicMaterial({ color: 0xffc400, side: THREE.DoubleSide })));
+
+function look(x, z, distance) {
+  riding = false;
+  controls.enabled = true;
+  controls.target.set(x, 0, z);
+  camera.position.set(x, distance * 0.75, z + distance * 0.7);
+  controls.update();
+}
+const bounds = new THREE.Box3().setFromPoints(route), centre = bounds.getCenter(new THREE.Vector3());
+const whole = () => look(centre.x, centre.z, bounds.getSize(new THREE.Vector3()).length() * 0.9);
+for (const stop of data.stops) {
+  const v = local(stop.at);
+  const el = document.createElement('div');
+  el.className = 'tag';
+  el.textContent = stop.name;
+  const tag = new CSS2DObject(el);
+  tag.position.set(v.x, 25, v.y);
+  scene.add(tag);
+  const button = document.createElement('button');
+  button.textContent = stop.name;
+  button.onclick = () => look(v.x, v.y, 280);
+  document.getElementById('buttons').append(button);
+}
+
+// ---- ride along the route ----
+let riding = false, travelled = 0, last = 0;
+const ahead = new THREE.Vector3(), eye = new THREE.Vector3();
+document.getElementById('drive').onclick = () => {
+  riding = !riding;
+  controls.enabled = !riding;
+  if (riding) { travelled = 0; eye.copy(along(0)).y += 14; ahead.copy(along(40)); }
+  else look(controls.target.x, controls.target.z, 280);
+};
+
+document.getElementById('all').onclick = whole;
+document.getElementById('satcredit').textContent = ' ' + CREDIT;
+document.getElementById('satellite').onchange = e => { showSatellite(e.target.checked); e.target.blur(); };
+whole();
+document.getElementById('status').textContent = `${data.buildings.length.toLocaleString()} buildings. Yellow route: ${data.routeKm} km.`;
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  labels.setSize(innerWidth, innerHeight);
+});
+// a flying key ends the ride and carries on from where you are
+const moveKeys = fly(camera, controls, { onStart: () => {
+  if (riding) { riding = false; controls.enabled = true; controls.target.copy(along(travelled)); }
+} });
+renderer.setAnimationLoop(time => {
+  moveKeys();
+  const dt = Math.min((time - last) / 1000, 0.05);
+  last = time;
+  if (riding) {
+    travelled = (travelled + dt * 25) % total;
+    const car = along(travelled);
+    const back = along(Math.max(travelled - 30, 0));
+    const smooth = 1 - Math.exp(-dt * 3);
+    back.y += 14;
+    eye.lerp(back, smooth);
+    ahead.lerp(along(travelled + 30), smooth);
+    camera.position.copy(eye);
+    camera.lookAt(ahead);
+    controls.target.copy(car);
+  } else controls.update();
+  sat.update(controls.target, camera.position.distanceTo(controls.target));
+  renderer.render(scene, camera);
+  labels.render(scene, camera);
+});
+window.viewer = { camera, controls, look };
+</script>
+</body>
+</html>

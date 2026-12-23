@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tamale Race</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#b9cbd8;font:14px/1.4 system-ui,sans-serif;color:#1d1d1b}
+  canvas{display:block}
+  .panel{position:fixed;background:rgba(255,255,255,.92);border-radius:8px;padding:8px 14px}
+  #race{top:12px;left:12px;min-width:190px}
+  #time{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+  #speed{bottom:12px;left:50%;transform:translateX(-50%);font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+  #speed small{font-size:13px;font-weight:400}
+  #help{left:12px;bottom:12px;font-size:12px}
+  #map{position:fixed;top:12px;right:12px;width:200px;height:260px;background:rgba(255,255,255,.92);border-radius:8px}
+  #arrow{position:fixed;top:14px;left:50%;margin-left:-22px;width:44px;height:44px}
+  #message{top:30%;left:50%;transform:translateX(-50%);text-align:center;font-size:20px;max-width:80vw}
+  #credit{right:8px;bottom:8px;font-size:11px;padding:4px 8px}
+  a{color:inherit}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div class="panel" id="race"><div id="time">0:00.0</div><div id="next">Building the city…</div><div id="best"></div></div>
+<svg id="arrow" viewBox="-12 -12 24 24" aria-label="Direction of next checkpoint"><path d="M0-11 9 9 0 4-9 9Z" fill="#ffc400" stroke="#1d1d1b" stroke-width="1.2"/></svg>
+<canvas id="map" width="400" height="520"></canvas>
+<div class="panel" id="speed">0 <small>km/h</small></div>
+<div class="panel" id="help"><b>W</b> go · <b>S</b> brake and reverse · <b>A D</b> steer<br><b>Space</b> drift · <b>R</b> back to last checkpoint<br><b>Enter</b> start again · <b>V</b> satellite on/off · <a href="index.html">View the map</a><br><a href="mosque/">Walk around the Central Mosque</a></div>
+<div class="panel" id="message" hidden></div>
+<div class="panel" id="credit">Map © OpenStreetMap contributors, ODbL<span id="satcredit"></span></div>
+<script type="module">
+import * as THREE from 'three';
+import { buildWorld, ribbon, flat } from './world.js';
+import { CREDIT } from './satellite.js';
+
+const $ = id => document.getElementById(id);
+const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true, stencil: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.5, 2500);
+const { data, route, along, total, segments, sat, showSatellite } = await buildWorld(scene);
+scene.fog = new THREE.Fog(0xb9cbd8, 500, 2200);
+scene.add(new THREE.Mesh(ribbon(route, 0.6, 0.34), new THREE.MeshBasicMaterial({ color: 0xffc400, side: THREE.DoubleSide })));
+
+// ---- quick lookup of the roads and walls near a point ----
+const CELL = 30;
+function grid(items, ends) {
+  const cells = new Map();
+  for (const item of items) {
+    const [a, b, pad] = ends(item);
+    for (let x = Math.floor((Math.min(a.x, b.x) - pad) / CELL); x <= Math.floor((Math.max(a.x, b.x) + pad) / CELL); x++)
+      for (let z = Math.floor((Math.min(a.z, b.z) - pad) / CELL); z <= Math.floor((Math.max(a.z, b.z) + pad) / CELL); z++) {
+        const key = x + ',' + z;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(item);
+      }
+  }
+  return p => cells.get(Math.floor(p.x / CELL) + ',' + Math.floor(p.z / CELL)) ?? [];
+}
+const lon0 = (data.bbox[0] + data.bbox[2]) / 2, lat0 = (data.bbox[1] + data.bbox[3]) / 2;
+const K = 111320 * Math.cos(lat0 * Math.PI / 180);
+const flatPoint = ([lon, lat]) => ({ x: (lon - lon0) * K, z: -(lat - lat0) * 111320 });
+const walls = [];
+for (const b of data.buildings)
+  for (let i = 1; i < b.p.length; i++) walls.push({ a: flatPoint(b.p[i - 1]), b: flatPoint(b.p[i]) });
+const roadsAt = grid(segments, s => [s.a, s.b, s.width / 2 + 2]);
+const wallsAt = grid(walls, w => [w.a, w.b, 2]);
+
+function nearestOn(p, a, b) {
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const t = THREE.MathUtils.clamp(((p.x - a.x) * dx + (p.z - a.z) * dz) / (dx * dx + dz * dz || 1), 0, 1);
+  const x = a.x + dx * t, z = a.z + dz * t;
+  return { t, x, z, d: Math.hypot(p.x - x, p.z - z) };
+}
+// the road under the car, on the same level (so the overhead and the road below stay apart)
+function roadUnder(p) {
+  let best = null;
+  for (const s of roadsAt(p)) {
+    const n = nearestOn(p, s.a, s.b);
+    if (n.d > s.width / 2 + 1) continue;
+    const y = s.a.y + (s.b.y - s.a.y) * n.t;
+    if (Math.abs(y - p.y) > 1.2) continue;
+    const score = n.d - s.width / 2;
+    if (!best || score < best.score) best = { y, score };
+  }
+  return best;
+}
+
+// ---- the car ----
+const car = new THREE.Group(), wheels = [], fronts = [];
+function box(w, h, l, color, x, y, z, parent = car) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), flat(color));
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+box(1.9, 0.55, 4.2, 0xc8102e, 0, 0.75, 0);
+box(1.7, 0.55, 2.0, 0x22303c, 0, 1.3, -0.3);
+box(1.75, 0.1, 1.6, 0xc8102e, 0, 1.62, -0.35);
+box(0.5, 0.03, 4.22, 0xfcd116, 0, 1.04, 0);
+box(1.92, 0.12, 4.0, 0x006b3f, 0, 0.55, 0);
+for (const x of [-0.65, 0.65]) {
+  box(0.4, 0.18, 0.05, 0xff3b30, x, 0.82, -2.12);
+  box(0.4, 0.18, 0.05, 0xfff7cc, x, 0.82, 2.12);
+}
+const tyre = new THREE.CylinderGeometry(0.42, 0.42, 0.34, 16).rotateZ(Math.PI / 2);
+for (const [x, z] of [[-0.95, 1.35], [0.95, 1.35], [-0.95, -1.35], [0.95, -1.35]]) {
+  const pivot = new THREE.Group();
+  pivot.position.set(x, 0.42, z);
+  const wheel = new THREE.Mesh(tyre, flat(0x151515));
+  box(0.36, 0.1, 0.5, 0xbbbbbb, 0, 0, 0, wheel);
+  pivot.add(wheel);
+  car.add(pivot);
+  wheels.push(wheel);
+  if (z > 0) fronts.push(pivot);
+}
+scene.add(car);
+
+// ---- checkpoints ----
+const count = Math.max(1, Math.round(total / 600));
+const gates = Array.from({ length: count }, (_, i) => {
+  const d = total * (i + 1) / count, at = along(d), before = along(d - 10);
+  return { d, at, heading: Math.atan2(at.x - before.x, at.z - before.z) };
+});
+const arch = new THREE.Group();
+for (const x of [-9, 9]) box(0.6, 6, 0.6, 0xfcd116, x, 3, 0, arch);
+const banner = box(18.6, 1.2, 0.4, 0xc8102e, 0, 6.4, 0, arch);
+scene.add(arch);
+
+// ---- race state ----
+const car_ = { pos: new THREE.Vector3(), heading: 0, speed: 0, slide: 0 };
+let next = 0, time = 0, running = false, done = false, best = +localStorage.getItem('tamale-best') || 0;
+const clock = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+function showGate() {
+  const g = gates[next];
+  arch.visible = !!g;
+  if (!g) return;
+  arch.position.copy(g.at);
+  arch.rotation.y = g.heading;
+  banner.material.color.set(next === gates.length - 1 ? 0x006b3f : 0xc8102e);
+}
+function placeAt(d) {
+  const at = along(d), ahead = along(d + 8);
+  car_.pos.copy(at);
+  car_.heading = Math.atan2(ahead.x - at.x, ahead.z - at.z);
+  car_.speed = car_.slide = 0;
+  car.position.copy(at);
+  car.rotation.y = car_.heading;
+  snapCamera = true;
+}
+function restart() {
+  next = 0; time = 0; running = done = false;
+  $('message').hidden = true;
+  placeAt(0);
+  showGate();
+}
+let snapCamera = true;
+$('best').textContent = best ? `Best: ${clock(best)}` : '';
+
+const keys = new Set();
+let satOn = true;
+showSatellite(true, true);
+$('satcredit').textContent = ' · ' + CREDIT;
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (/^(Key[WASDR]|Arrow|Space|Enter)/.test(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.code === 'Enter') restart();
+  if (e.code === 'KeyV' && !e.repeat) showSatellite(satOn = !satOn, true);
+  if (e.code === 'KeyR' && !done) placeAt(next ? gates[next - 1].d : 0);
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+const held = (...codes) => codes.some(c => keys.has(c));
+
+function drive(dt) {
+  const gas = held('KeyW', 'ArrowUp') && !done, brake = held('KeyS', 'ArrowDown');
+  const turn = (held('KeyA', 'ArrowLeft') ? 1 : 0) - (held('KeyD', 'ArrowRight') ? 1 : 0);
+  const drift = held('Space');
+  if (gas && !running && !done) running = true;
+
+  const road = roadUnder(car_.pos);
+  const top = road ? 45 : 16;               // metres per second: 160 km/h on road, 58 off it
+  let v = car_.speed;
+  if (gas) v += (v < 0 ? 30 : 14 * Math.max(0, 1 - v / top)) * dt;
+  if (brake) v -= (v > 0 ? 30 : 8) * dt;
+  v -= v * (gas ? 0.04 : 0.25) * dt;
+  if (v > top) v = Math.max(top, v - 25 * dt);
+  car_.speed = v = Math.max(v, -10);
+
+  // turns sharply at town speed, gently when flat out
+  const grip = Math.min(Math.abs(v) / 6, 1) * (drift ? 2.6 : 1.8) / (1 + Math.abs(v) / 45);
+  car_.heading += turn * grip * Math.sign(v) * dt;
+  car_.slide = THREE.MathUtils.damp(car_.slide, drift ? -turn * Math.min(Math.abs(v) / 80, 0.3) : 0, 4, dt);
+
+  const dir = car_.heading + car_.slide;
+  const move = { x: Math.sin(dir) * v * dt, z: Math.cos(dir) * v * dt };
+  const p = car_.pos.clone();
+  p.x += move.x; p.z += move.z;
+  const under = roadUnder(p);
+  if (!under && car_.pos.y > 1) {           // railings on the overhead
+    car_.speed *= 0.6;
+    car_.heading += turn * 0.5 * dt;
+  } else {
+    if (under) p.y = under.y;
+    else {
+      p.y = 0;
+      // walls stop you; mapped roads always stay open
+      for (const w of wallsAt(p)) {
+        const n = nearestOn(p, w.a, w.b);
+        if (n.d >= 1.3 || n.d === 0) continue;
+        const nx = (p.x - n.x) / n.d, nz = (p.z - n.z) / n.d;
+        p.x = n.x + nx * 1.3; p.z = n.z + nz * 1.3;
+        const hit = Math.abs(Math.sin(dir) * nx + Math.cos(dir) * nz);
+        car_.speed *= 1 - 0.7 * hit;
+      }
+    }
+    car_.pos.copy(p);
+  }
+
+  car.position.copy(car_.pos);
+  car.rotation.y = car_.heading;
+  for (const w of wheels) w.rotation.x += v * dt / 0.42;
+  for (const f of fronts) f.rotation.y = turn * 0.4;
+
+  const g = gates[next];
+  if (g && Math.hypot(car_.pos.x - g.at.x, car_.pos.z - g.at.z) < 22 && Math.abs(car_.pos.y - g.at.y) < 4) {
+    next++;
+    showGate();
+    if (next === gates.length) {
+      running = false; done = true;
+      const record = !best || time < best;
+      if (record) localStorage.setItem('tamale-best', best = time);
+      $('best').textContent = `Best: ${clock(best)}`;
+      $('message').innerHTML = `<b>You reached Tamale Airport!</b><br>${clock(time)}${record ? ' (new best)' : ''}<br>Press Enter to race again.`;
+      $('message').hidden = false;
+    }
+  }
+}
+
+// ---- small map ----
+const map = $('map').getContext('2d');
+const bounds = new THREE.Box3().setFromPoints(route), size = bounds.getSize(new THREE.Vector3());
+const scale = Math.min(360 / size.x, 480 / size.z);
+const mx = p => 200 + (p.x - (bounds.min.x + bounds.max.x) / 2) * scale;
+const my = p => 260 + (p.z - (bounds.min.z + bounds.max.z) / 2) * scale;
+const line = new Path2D();
+route.forEach((p, i) => line[i ? 'lineTo' : 'moveTo'](mx(p), my(p)));
+function dot(p, color, r) { map.fillStyle = color; map.beginPath(); map.arc(mx(p), my(p), r, 0, 7); map.fill(); }
+function hud() {
+  map.clearRect(0, 0, 400, 520);
+  map.strokeStyle = '#c99a00'; map.lineWidth = 6; map.stroke(line);
+  if (gates[next]) dot(gates[next].at, '#006b3f', 9);
+  dot(car_.pos, '#c8102e', 11);
+  $('time').textContent = clock(time);
+  $('speed').innerHTML = `${Math.round(Math.abs(car_.speed) * 3.6)} <small>km/h</small>`;
+  const g = gates[next];
+  $('arrow').style.display = g ? '' : 'none';
+  if (!g) { $('next').textContent = 'Finished'; return; }
+  const dx = g.at.x - car_.pos.x, dz = g.at.z - car_.pos.z;
+  $('arrow').style.transform = `rotate(${car_.heading - Math.atan2(dx, dz)}rad)`;
+  $('next').textContent = `Checkpoint ${next + 1} of ${gates.length}: ${Math.round(Math.hypot(dx, dz))} m`;
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const eye = new THREE.Vector3(), aim = new THREE.Vector3();
+let last = performance.now();
+restart();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (running) time += dt;
+  drive(dt);
+  // chase camera
+  const fx = Math.sin(car_.heading), fz = Math.cos(car_.heading);
+  const wantEye = new THREE.Vector3(car_.pos.x - fx * 9, car_.pos.y + 3.8, car_.pos.z - fz * 9);
+  const wantAim = new THREE.Vector3(car_.pos.x + fx * 8, car_.pos.y + 1, car_.pos.z + fz * 8);
+  const smooth = snapCamera ? 1 : 1 - Math.exp(-dt * 9);
+  snapCamera = false;
+  eye.lerp(wantEye, smooth);
+  aim.lerp(wantAim, smooth);
+  camera.position.copy(eye);
+  camera.lookAt(aim);
+  sat.update(car_.pos, 10);
+  renderer.render(scene, camera);
+  hud();
+});
+window.game = { car: car_, gates, placeAt, restart, drive, keys, along, total, state: () => ({ next, time, done, total }) };
+</script>
+</body>
+</html>

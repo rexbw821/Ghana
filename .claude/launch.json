@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "tamale", "runtimeExecutable": "python", "runtimeArgs": ["tamale-viewer/serve.py"], "port": 8765 }
+  ]
+}

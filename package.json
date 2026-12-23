@@ -1,0 +1,9 @@
+{
+  "name": "ghana-game",
+  "private": true,
+  "scripts": {
+    "start": "python tamale-viewer/serve.py --open",
+    "knust": "python tamale-viewer/serve.py --open=knust/",
+    "mosque": "python tamale-viewer/serve.py --open=mosque/"
+  }
+}

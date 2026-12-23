@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tamale from the air</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#b9cbd8;font:14px/1.4 system-ui,sans-serif;color:#1d1d1b}
+  canvas{display:block}
+  .panel{position:fixed;background:rgba(255,255,255,.92);border-radius:8px;padding:10px 14px}
+  #info{top:12px;left:12px;max-width:290px}
+  #info h1{font-size:16px;margin:0 0 4px}
+  #info p{margin:4px 0}
+  #info button,#info label{font:inherit;margin:6px 8px 0 0}
+  #credit{right:8px;bottom:8px;font-size:11px;padding:4px 8px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div class="panel" id="info">
+  <h1>Tamale: Jisonaayili and Kanvili</h1>
+  <p><b>W A S D</b> to fly, <b>E</b> up, <b>Q</b> down, <b>Shift</b> faster.<br>Drag to turn. Right-drag to slide. Scroll to zoom.</p>
+  <label><input type="checkbox" id="show" checked> 3D buildings (guessed heights)</label><br>
+  <button id="top">Look straight down</button>
+  <p id="status">Loading…</p>
+  <p><a href="index.html">Back to the city map</a></p>
+</div>
+<div class="panel" id="credit">Drone photos (Sept 2026): SDI via OpenAerialMap, CC BY 4.0 · Buildings and roads © OpenStreetMap contributors, ODbL</div>
+<script type="module">
+import * as THREE from 'three';
+import { MapControls } from 'three/addons/controls/MapControls.js';
+import { fly } from './fly.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const data = await (await fetch('data.json')).json();
+const [west, south, east, north] = data.bbox;
+const lon0 = (west + east) / 2, lat0 = (south + north) / 2;
+const M = 111320, K = M * Math.cos(lat0 * Math.PI / 180);
+// metres from the centre; x = east, z = south
+const local = (lon, lat) => [(lon - lon0) * K, -(lat - lat0) * M];
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.append(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xb9cbd8);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a7560, 1.7));
+const sun = new THREE.DirectionalLight(0xfff2dd, 1.6);
+sun.position.set(300, 500, 200);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 1, 20000);
+camera.position.set(-150, 700, 1000);
+const controls = new MapControls(camera, renderer.domElement);
+controls.maxPolarAngle = 1.45;
+controls.minDistance = 25;
+controls.maxDistance = 5000;
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000), new THREE.MeshBasicMaterial({ color: 0xa8876a }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -1;
+scene.add(ground);
+
+// ---- drone photo tiles ----
+const tx = (lon, z) => Math.floor((lon + 180) / 360 * 2 ** z);
+const ty = (lat, z) => Math.floor((1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * 2 ** z);
+const tlon = (x, z) => x / 2 ** z * 360 - 180;
+const tlat = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** z))) * 180 / Math.PI;
+const layers = {
+  jiso: [-0.857731, 9.444996, -0.844389, 9.460075],
+  kanv: [-0.848975, 9.444352, -0.834962, 9.455396],
+};
+const seen = new Set(), queue = [], status = document.getElementById('status');
+let active = 0, loaded = 0;
+
+function want(layer, z, x, y) {
+  const key = `${layer}/${z}/${x}/${y}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  queue.push({ key, layer, z, x, y });
+  pump();
+}
+function pump() {
+  while (active < 4 && queue.length) {
+    const t = queue.shift();
+    active++;
+    new THREE.TextureLoader().load(`tiles/${t.key}`, tex => { addTile(t, tex); done(); }, undefined, done);
+  }
+}
+function done() {
+  active--;
+  pump();
+  status.textContent = active + queue.length ? `Loading photos… ${queue.length + active} to go` : loaded ? 'Photos loaded' : 'No photos loaded. Check your internet.';
+}
+function addTile({ layer, z, x, y }, tex) {
+  const [x0, z0] = local(tlon(x, z), tlat(y, z));
+  const [x1, z1] = local(tlon(x + 1, z), tlat(y + 1, z));
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  // black areas are outside the drone flight: hide them
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { map: { value: tex } },
+    vertexShader: `#include <common>
+      #include <logdepthbuf_pars_vertex>
+      varying vec2 v; void main(){ v=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+      #include <logdepthbuf_vertex>
+      }`,
+    fragmentShader: `#include <logdepthbuf_pars_fragment>
+      uniform sampler2D map; varying vec2 v; void main(){
+      #include <logdepthbuf_fragment>
+      vec4 c=texture2D(map,v); if(c.a<.5||max(c.r,max(c.g,c.b))<.004) discard; gl_FragColor=c;
+      #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(x1 - x0, z1 - z0), mat);
+  mesh.rotation.x = -Math.PI / 2;
+  // sharper tiles sit just above blurrier ones
+  mesh.position.set((x0 + x1) / 2, (z - 18) * 0.15 + (layer === 'kanv' ? 0.05 : 0), (z0 + z1) / 2);
+  scene.add(mesh);
+  loaded++;
+}
+for (const [name, [w, s, e, n]] of Object.entries(layers))
+  for (let x = tx(w, 18); x <= tx(e, 18); x++)
+    for (let y = ty(n, 18); y <= ty(s, 18); y++) want(name, 18, x, y);
+
+// sharper photos around the point you are looking at, once you zoom in
+function sharpen() {
+  const d = camera.position.distanceTo(controls.target);
+  if (d > 350) return;
+  const z = d < 130 ? 20 : 19;
+  const lon = lon0 + controls.target.x / K, lat = lat0 - controls.target.z / M;
+  for (const [name, [w, s, e, n]] of Object.entries(layers))
+    for (let x = tx(lon, z) - 3; x <= tx(lon, z) + 3; x++)
+      for (let y = ty(lat, z) - 3; y <= ty(lat, z) + 3; y++)
+        if (tlon(x + 1, z) > w && tlon(x, z) < e && tlat(y, z) > s && tlat(y + 1, z) < n) want(name, z, x, y);
+}
+controls.addEventListener('end', sharpen);
+renderer.domElement.addEventListener('wheel', () => setTimeout(sharpen, 300));
+
+// ---- buildings ----
+const walls = [0xd9c6a5, 0xe8e2d4, 0xc9a98a, 0xbfb7aa].map(c => new THREE.Color(c));
+const parts = [];
+data.buildings.forEach((ring, i) => {
+  const shape = new THREE.Shape(ring.slice(0, -1).map(([lon, lat]) => {
+    const [x, z] = local(lon, lat);
+    return new THREE.Vector2(x, -z);
+  }));
+  const g = new THREE.ExtrudeGeometry(shape, { depth: 3 + (i % 5) * 0.25, bevelEnabled: false });
+  g.rotateX(-Math.PI / 2);
+  const c = walls[i % walls.length], n = g.attributes.position.count;
+  g.setAttribute('color', new THREE.Float32BufferAttribute(Array.from({ length: n }, () => [c.r, c.g, c.b]).flat(), 3));
+  parts.push(g);
+});
+const houses = new THREE.Mesh(mergeGeometries(parts), new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.85 }));
+scene.add(houses);
+document.getElementById('show').onchange = e => houses.visible = e.target.checked;
+document.getElementById('top').onclick = () => {
+  const t = controls.target, d = camera.position.distanceTo(t);
+  camera.position.set(t.x, d, t.z + 0.01);
+  controls.update();
+};
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+const moveKeys = fly(camera, controls, { onStop: sharpen });
+renderer.setAnimationLoop(() => { moveKeys(); controls.update(); renderer.render(scene, camera); });
+window.viewer = { camera, controls, sharpen };
+</script>
+</body>
+</html>
